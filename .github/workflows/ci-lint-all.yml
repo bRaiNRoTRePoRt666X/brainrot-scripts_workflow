@@ -1,0 +1,214 @@
+name: CI - Lint All
+
+on:
+  push:
+    branches: [main, '**']
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint_shell:
+    name: Lint Shell Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install ShellCheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+
+      - name: Run ShellCheck (Circuit - no retry, fail fast)
+        id: shellcheck
+        continue-on-error: true
+        run: |
+          chmod +x scripts/common/*.sh
+          scripts/common/circuit_breaker.sh "ci-lint-shell" 4 60 \
+            "shellcheck scripts/**/*.sh" 2>&1 | tee /tmp/shellcheck.log
+
+      - name: Upload ShellCheck Results
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shellcheck-results
+          path: /tmp/shellcheck.log
+          retention-days: 30
+
+      - name: Comment on PR (Shell)
+        if: github.event_name == 'pull_request' && failure()
+        uses: peter-evans/create-or-update-comment@v4
+        with:
+          issue-number: ${{ github.event.pull_request.number }}
+          body: '🧠 **Shell lint failed** — Check artifacts for details.'
+
+  lint_python:
+    name: Lint Python
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Linters
+        run: |
+          pip install flake8 black mypy
+
+      - name: Run Black (Circuit - no retry)
+        id: black
+        continue-on-error: true
+        run: |
+          chmod +x scripts/common/*.sh
+          scripts/common/circuit_breaker.sh "ci-lint-black" 4 60 \
+            "black --check scripts/**/*.py" 2>&1 | tee /tmp/black.log
+
+      - name: Run Flake8 (Circuit - no retry)
+        id: flake8
+        continue-on-error: true
+        run: |
+          scripts/common/circuit_breaker.sh "ci-lint-flake8" 4 60 \
+            "flake8 scripts/" 2>&1 | tee /tmp/flake8.log
+
+      - name: Run Mypy (Circuit - no retry)
+        id: mypy
+        continue-on-error: true
+        run: |
+          scripts/common/circuit_breaker.sh "ci-lint-mypy" 4 60 \
+            "mypy scripts/**/*.py --ignore-missing-imports" 2>&1 | tee /tmp/mypy.log
+
+      - name: Upload Python Lint Results
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-lint-results
+          path: /tmp/*.log
+          retention-days: 30
+
+      - name: Comment on PR (Python)
+        if: github.event_name == 'pull_request' && failure()
+        uses: peter-evans/create-or-update-comment@v4
+        with:
+          issue-number: ${{ github.event.pull_request.number }}
+          body: '🧠 **Python lint failed** — Check artifacts for details.'
+
+  lint_yaml:
+    name: Lint YAML
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install yamllint
+        run: pip install yamllint
+
+      - name: Run yamllint (Circuit - no retry)
+        id: yamllint
+        continue-on-error: true
+        run: |
+          chmod +x scripts/common/*.sh
+          scripts/common/circuit_breaker.sh "ci-lint-yaml" 4 60 \
+            "yamllint .github/workflows/" 2>&1 | tee /tmp/yamllint.log
+
+      - name: Upload YAML Lint Results
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: yaml-lint-results
+          path: /tmp/yamllint.log
+          retention-days: 30
+
+  test_workflows:
+    name: Test Workflows
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Run Tests (Circuit - no retry, fail fast)
+        id: test
+        continue-on-error: true
+        run: |
+          chmod +x scripts/common/*.sh tests/test_workflow.sh
+          scripts/common/circuit_breaker.sh "ci-test" 4 60 \
+            "./tests/test_workflow.sh" 2>&1 | tee /tmp/test-results.log
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload Test Results
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: /tmp/test-results.log
+          retention-days: 30
+
+      - name: Comment on PR (Tests)
+        if: github.event_name == 'pull_request' && failure()
+        uses: peter-evans/create-or-update-comment@v4
+        with:
+          issue-number: ${{ github.event.pull_request.number }}
+          body: '🧠 **Tests failed** — Check artifacts for details.'
+
+  validate_env:
+    name: Validate Environment Config
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Validate brainrot_env.py (Circuit - no retry)
+        id: validate
+        continue-on-error: true
+        run: |
+          chmod +x scripts/common/*.sh
+          scripts/common/circuit_breaker.sh "ci-env-validate" 4 60 \
+            "python scripts/common/brainrot_env.py" 2>&1 | tee /tmp/env-validate.log
+
+      - name: Upload Env Validation Results
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: env-validation-results
+          path: /tmp/env-validate.log
+          retention-days: 30
+
+  summary:
+    name: CI Summary
+    runs-on: ubuntu-latest
+    needs: [lint_shell, lint_python, lint_yaml, test_workflows, validate_env]
+    if: always()
+    steps:
+      - name: Check Overall Status
+        id: check
+        run: |
+          results="${{ needs.lint_shell.result }} ${{ needs.lint_python.result }} ${{ needs.lint_yaml.result }} ${{ needs.test_workflows.result }} ${{ needs.validate_env.result }}"
+          if echo "$results" | grep -q "failure"; then
+            echo "status=failure" >> $GITHUB_OUTPUT
+            echo "🧠 CI FAILED"
+            exit 1
+          else
+            echo "status=success" >> $GITHUB_OUTPUT
+            echo "🧠 CI PASSED"
+          fi
+
+      - name: Create Issue on Failure
+        if: failure()
+        uses: peter-evans/create-issue-from-file@v5
+        with:
+          title: '🧠 CI Pipeline Failed — ${{ github.sha }}'
+          content-filepath: /tmp/ci-failure-report.md
+          labels: 'ci-failure,brainrot-alert'

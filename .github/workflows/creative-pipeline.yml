@@ -1,0 +1,154 @@
+name: Creative Pipeline
+
+on:
+  push:
+    branches: [main]
+    paths: ['scripts/creative/**']
+  workflow_dispatch:
+    inputs:
+      script_id:
+        description: 'Script ID to process'
+        required: true
+        default: 'EP001'
+
+env:
+  CREATIVE_REPO: ${{ vars.CREATIVE_REPO || 'bRaiNRoTRePoRt666X/brainrot-departments_creative_scripts' }}
+
+jobs:
+  generate_storyboard:
+    name: Generate Storyboard
+    runs-on: ubuntu-latest
+    outputs:
+      outcome: ${{ steps.generate.outcome }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Validate Environment
+        run: python scripts/common/brainrot_env.py
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRAINROT_API_KEY: ${{ secrets.BRAINROT_API_KEY }}
+
+      - name: Generate Storyboard (Circuit + Retry)
+        id: generate
+        continue-on-error: true
+        run: |
+          chmod +x scripts/common/*.sh scripts/creative/generate_storyboard.sh
+          scripts/common/circuit_breaker.sh "creative-storyboard" 5 120 \
+            "scripts/creative/generate_storyboard.sh ${{ github.event.inputs.script_id || 'EP001' }}"
+        env:
+          BRAINROT_API_KEY: ${{ secrets.BRAINROT_API_KEY }}
+          GITHUB_SHA: ${{ github.sha }}
+
+      - name: Upload Storyboard Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: storyboards
+          path: ./output/storyboards/
+          retention-days: 7
+
+      - name: Upload Creative Failure Logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: creative-failure-logs
+          path: |
+            ./output/
+            /tmp/brainrot.log
+            /tmp/brainrot_circuits/
+          retention-days: 30
+
+      - name: Brainrot Failure Alert
+        if: failure()
+        uses: peter-evans/repository-dispatch@v3
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          repository: bRaiNRoTRePoRt666X/brainrotreport666
+          event-type: brainrot-failure
+          client-payload: '{"workflow": "creative-pipeline", "job": "generate_storyboard", "sha": "${{ github.sha }}", "error": "Storyboard generation crashed after retries"}'
+
+  sync_graphics:
+    name: Sync Graphics
+    runs-on: ubuntu-latest
+    needs: generate_storyboard
+    if: needs.generate_storyboard.outcome == 'success'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Download Storyboard
+        uses: actions/download-artifact@v4
+        with:
+          name: storyboards
+          path: ./output/storyboards
+
+      - name: Sync Graphics (Circuit + Retry)
+        id: sync
+        continue-on-error: true
+        run: |
+          chmod +x scripts/common/*.sh
+          scripts/common/circuit_breaker.sh "creative-graphics-sync" 5 120 \
+            "python scripts/creative/sync_graphics.py --output ./graphics"
+        env:
+          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
+
+      - name: Upload Graphics Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: graphics
+          path: ./graphics/
+          retention-days: 7
+
+      - name: Upload Graphics Failure Logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: graphics-failure-logs
+          path: ./graphics/
+          retention-days: 30
+
+  notify_production:
+    name: Notify Production Department
+    runs-on: ubuntu-latest
+    needs: [generate_storyboard, sync_graphics]
+    if: always()
+    steps:
+      - name: Check Overall Status
+        id: check
+        run: |
+          echo "Creative: ${{ needs.generate_storyboard.result }}"
+          echo "Graphics: ${{ needs.sync_graphics.result }}"
+          if [ "${{ needs.generate_storyboard.result }}" = "success" ] && [ "${{ needs.sync_graphics.result }}" = "success" ]; then
+            echo "status=success" >> $GITHUB_OUTPUT
+          else
+            echo "status=failure" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Send Success Notification
+        if: steps.check.outputs.status == 'success'
+        uses: peter-evans/repository-dispatch@v3
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          repository: bRaiNRoTRePoRt666X/brainrot-departments_creative_graphics
+          event-type: creative-complete
+          client-payload: '{"ref": "${{ github.ref }}", "sha": "${{ github.sha }}"}'
+
+      - name: Send Failure Notification
+        if: steps.check.outputs.status == 'failure'
+        uses: peter-evans/repository-dispatch@v3
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          repository: bRaiNRoTRePoRt666X/brainrotreport666
+          event-type: brainrot-failure
+          client-payload: '{"workflow": "creative-pipeline", "stage": "notify_production", "error": "Creative pipeline failed before completion"}'

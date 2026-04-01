@@ -1,0 +1,13 @@
+# Brainrot VFX + shared Python deps
+# Drop this in scripts/vfx/
+
+numpy==1.26.4
+pandas==2.2.2
+opencv-python-headless==4.9.0.80
+Pillow==10.3.0
+requests==2.32.3
+PyYAML==6.0.1
+tqdm==4.66.4
+python-dotenv==1.0.1
+
+# Add Blender Python bindings or custom brainrot libs here later

@@ -1,0 +1,208 @@
+name: VFX Orchestrator
+
+on:
+  workflow_run:
+    workflows: ["Creative Pipeline"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      scene_id:
+        description: 'Scene ID to render'
+        required: true
+        default: 'SC001'
+      preset:
+        description: 'Render preset'
+        required: true
+        default: 'default'
+        type: choice
+        options:
+          - default
+          - high
+          - ultra
+
+env:
+  VFX_REPO: ${{ vars.VFX_REPO || 'bRaiNRoTRePoRt666X/brainrot-vfx' }}
+
+jobs:
+  setup_vfx_project:
+    name: Setup VFX Project
+    runs-on: ubuntu-latest
+    outputs:
+      outcome: ${{ steps.setup.outcome }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Initialize VFX Project (Circuit + Retry)
+        id: setup
+        continue-on-error: true
+        run: |
+          chmod +x scripts/common/*.sh
+          scripts/common/circuit_breaker.sh "vfx-project-setup" 5 120 \
+            "python scripts/vfx/render_pipeline.py setup ./vfx_project"
+
+      - name: Upload VFX Project
+        uses: actions/upload-artifact@v4
+        with:
+          name: vfx_project
+          path: ./vfx_project/
+          retention-days: 7
+
+      - name: Upload Setup Failure Logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vfx-setup-failure-logs
+          path: ./vfx_project/
+          retention-days: 30
+
+      - name: Brainrot Failure Alert
+        if: failure()
+        uses: peter-evans/repository-dispatch@v3
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          repository: bRaiNRoTRePoRt666X/brainrotreport666
+          event-type: brainrot-failure
+          client-payload: '{"workflow": "vfx-orchestrator", "job": "setup_vfx_project", "error": "VFX project setup failed"}'
+
+  process_effects:
+    name: Process Effect Chain
+    runs-on: ubuntu-latest
+    needs: setup_vfx_project
+    if: needs.setup_vfx_project.outcome == 'success'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download VFX Project
+        uses: actions/download-artifact@v4
+        with:
+          name: vfx_project
+          path: ./vfx_project
+
+      - name: Configure Effect Chain (Circuit + Retry)
+        id: effects
+        continue-on-error: true
+        run: |
+          chmod +x scripts/common/*.sh scripts/vfx/effect_chain.sh
+          scripts/common/circuit_breaker.sh "vfx-effect-chain" 5 120 \
+            "scripts/vfx/effect_chain.sh ${{ github.event.inputs.scene_id || 'SC001' }} color_grade motion_blur film_grain sharpen"
+        env:
+          BRAINROT_API_KEY: ${{ secrets.BRAINROT_API_KEY }}
+          VFX_SECRET: ${{ secrets.VFX_SECRET }}
+
+      - name: Upload Effect Chain
+        uses: actions/upload-artifact@v4
+        with:
+          name: effect_chain
+          path: ./vfx_project/*_effect_chain.json
+          retention-days: 7
+
+      - name: Upload Effects Failure Logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: effects-failure-logs
+          path: ./vfx_project/
+          retention-days: 30
+
+      - name: Brainrot Failure Alert
+        if: failure()
+        uses: peter-evans/repository-dispatch@v3
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          repository: bRaiNRoTRePoRt666X/brainrotreport666
+          event-type: brainrot-failure
+          client-payload: '{"workflow": "vfx-orchestrator", "job": "process_effects", "error": "Effect chain configuration failed"}'
+
+  render:
+    name: Queue Render
+    runs-on: ubuntu-latest
+    needs: process_effects
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Download VFX Project
+        uses: actions/download-artifact@v4
+        with:
+          name: vfx_project
+          path: ./vfx_project
+
+      - name: Queue Render (Circuit + Retry - 3 failures, 300s timeout)
+        id: render
+        continue-on-error: true
+        run: |
+          chmod +x scripts/common/*.sh
+          scripts/common/circuit_breaker.sh "vfx-render" 3 300 \
+            "python scripts/vfx/render_pipeline.py render ${{ github.event.inputs.scene_id || 'SC001' }} --preset ${{ github.event.inputs.preset || 'default' }} --project ./vfx_project"
+        env:
+          BLENDER_PATH: ${{ secrets.BLENDER_PATH }}
+          VFX_SECRET: ${{ secrets.VFX_SECRET }}
+
+      - name: Upload Render Output
+        uses: actions/upload-artifact@v4
+        with:
+          name: renders
+          path: ./vfx_project/renders/
+          retention-days: 7
+
+      - name: Upload Render Failure Logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: render-failure-logs
+          path: ./vfx_project/
+          retention-days: 30
+
+      - name: Brainrot Failure Alert
+        if: failure()
+        uses: peter-evans/repository-dispatch@v3
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          repository: bRaiNRoTRePoRt666X/brainrotreport666
+          event-type: brainrot-failure
+          client-payload: '{"workflow": "vfx-orchestrator", "job": "render", "error": "Render pipeline crashed after retries"}'
+
+  notify_post_production:
+    name: Notify Post-Production
+    runs-on: ubuntu-latest
+    needs: render
+    if: always()
+    steps:
+      - name: Check Render Status
+        id: check
+        run: |
+          if [ "${{ needs.render.result }}" = "success" ]; then
+            echo "status=success" >> $GITHUB_OUTPUT
+          else
+            echo "status=failure" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Send Success Notification
+        if: steps.check.outputs.status == 'success'
+        uses: peter-evans/repository-dispatch@v3
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          repository: bRaiNRoTRePoRt666X/brainrotreport666
+          event-type: vfx-complete
+          client-payload: '{"scene_id": "${{ github.event.inputs.scene_id }}", "preset": "${{ github.event.inputs.preset }}"}'
+
+      - name: Send Failure Notification
+        if: steps.check.outputs.status == 'failure'
+        uses: peter-evans/repository-dispatch@v3
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          repository: bRaiNRoTRePoRt666X/brainrotreport666
+          event-type: brainrot-failure
+          client-payload: '{"workflow": "vfx-orchestrator", "stage": "notify_post_production", "error": "VFX render failed"}'
